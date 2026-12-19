@@ -1,14 +1,3 @@
-"""
-All file handling for the tutor lives here, in plain Python.
-The model only writes text (lessons, quizzes, syllabus JSON). It never decides where files go.
-
-Folder layout per subject:
-    subjects/<subject>/log.csv                 one row per event (subject created, syllabus created, taught, done)
-    subjects/<subject>/syllabus-<name>.csv     lessons and their status
-    subjects/<subject>/quiz-<name>.csv         quiz questions and tasks
-    subjects/<subject>/sources-<name>.json     search results the syllabus was built from
-"""
-
 import csv
 import json
 from datetime import datetime
@@ -32,13 +21,21 @@ SYLLABUS_SYSTEM = (
     "You write course syllabi. Reply with a JSON list only. "
     "Each item is an object with keys: title, level, objective, source."
 )
-TEACH_SYSTEM = (
+LESSON_SYSTEM = (
     "You are a patient tutor. Explain in plain language first. "
-    "Use formulas only when they help. Short sentences. No filler."
+    "You cannot save progress or change lessons, so never say a lesson is finished or saved. "
+    "When the lesson needs math, write every formula in LaTeX: inline as $...$ and displayed as $$...$$. "
+    "Never write formulas as plain text or inside brackets. Explain each symbol in plain words. "
+    "Use Markdown. Short sentences. No filler. Do not invent facts beyond the reference material."
 )
 QUIZ_SYSTEM = (
     "You write quizzes. Reply with a JSON list only. "
     "Each item is an object with keys: type, question, expected_answer, source."
+)
+QA_SYSTEM = (
+    "You are a patient tutor. Answer the learner's question about the current lesson. "
+    "Use the lesson text and the reference material. If the answer is not covered there, say so briefly. "
+    "Keep answers short. Write any formula in LaTeX: inline as $...$ and displayed as $$...$$."
 )
 
 
@@ -71,6 +68,10 @@ def _sources_path(subject: str, syllabus: str) -> Path:
     return subject_dir(subject) / f"sources-{_slug(syllabus)}.json"
 
 
+def _lesson_text_path(subject: str, syllabus: str, lesson_id: str) -> Path:
+    return subject_dir(subject) / f"lessons-{_slug(syllabus)}" / f"{lesson_id}.md"
+
+
 def _read_csv(path: Path) -> list[dict]:
     if not path.is_file():
         return []
@@ -78,15 +79,16 @@ def _read_csv(path: Path) -> list[dict]:
         return list(csv.DictReader(f))
 
 
-def _write_csv(path: Path, header: list[str], rows: list[dict] | list[list]) -> None:
+def _write_csv_dicts(path: Path, header: list[str], rows: list[dict]) -> None:
     with open(path, "w", newline="", encoding="utf-8") as f:
-        if rows and isinstance(rows[0], dict):
-            writer = csv.DictWriter(f, fieldnames=header)
-            writer.writeheader()
-            writer.writerows(rows)
-        else:
-            csv.writer(f).writerow(header)
-            csv.writer(f).writerows(rows)
+        writer = csv.DictWriter(f, fieldnames=header)
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def _write_csv_header_only(path: Path, header: list[str]) -> None:
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        csv.writer(f).writerow(header)
 
 
 def _append_csv(path: Path, header: list[str], rows: list[list]) -> None:
@@ -153,13 +155,17 @@ def _ref_url(refs: list[dict], number) -> str:
     return refs[n - 1]["url"] if 1 <= n <= len(refs) else ""
 
 
+def _open_lesson(rows: list[dict]) -> dict | None:
+    return next((r for r in rows if r["status"] != "done"), None)
+
+
 # ---------- subjects ----------
 
 def create_subject(subject: str) -> None:
     """Creates the subject folder and its log.csv if they do not exist yet."""
     subject_dir(subject).mkdir(parents=True, exist_ok=True)
     if not _log_path(subject).exists():
-        _write_csv(_log_path(subject), LOG_HEADER, [])
+        _write_csv_header_only(_log_path(subject), LOG_HEADER)
         _log(subject, "", "", "", "subject_created")
 
 
@@ -173,10 +179,11 @@ def list_subjects() -> dict:
 
 
 def get_status(subject: str) -> str:
-    subject = subject.strip()
-    if not subject:
+    if not subject.strip():
         subjects = list_subjects()
-        return "No subjects yet." if not subjects else json.dumps(subjects)
+        return "No subjects yet. Create one below." if not subjects else "\n".join(
+            f"- {s}: {', '.join(names) or 'no syllabus yet'}" for s, names in subjects.items()
+        )
 
     folder = SUBJECTS_DIR / _slug(subject)
     if not folder.is_dir():
@@ -187,13 +194,13 @@ def get_status(subject: str) -> str:
         name = path.stem.replace("syllabus-", "", 1)
         rows = _read_csv(path)
         done = sum(r["status"] == "done" for r in rows)
-        nxt = next((r for r in rows if r["status"] != "done"), None)
+        nxt = _open_lesson(rows)
         nxt_text = f"next lesson {nxt['lesson_id']}: {nxt['title']}" if nxt else "all lessons done"
-        lines.append(f"- {name}: {done}/{len(rows)} done, {nxt_text}")
+        lines.append(f"- **{name}**: {done}/{len(rows)} done, {nxt_text}")
 
     if not lines:
-        return f"Subject '{subject}' exists but has no syllabus yet."
-    return f"Subject '{subject}':\n" + "\n".join(lines)
+        return f"Subject '{_slug(subject)}' exists but has no syllabus yet."
+    return f"Subject '{_slug(subject)}':\n" + "\n".join(lines)
 
 
 def startup_summary() -> str:
@@ -221,8 +228,10 @@ def create_syllabus(subject: str, syllabus: str, topic: str) -> str:
 
     prompt = (
         f"Topic: {topic}\n\n"
+        "Cover exactly what the learner asked for, in order from basics to the advanced topics they named. "
+        "Do not add unrelated topics.\n\n"
         f"Search results:\n{_format_refs(refs) or 'No results were found. Use general knowledge.'}\n\n"
-        f"Write a syllabus of 6 to {MAX_LESSONS} lessons, ordered from basics to intermediate. "
+        f"Write a syllabus of 4 to {MAX_LESSONS} lessons. "
         "Each item: title, level ('basics' or 'intermediate'), objective (one sentence), "
         "source (the number of the search result that supports the lesson, or 0)."
     )
@@ -243,87 +252,133 @@ def create_syllabus(subject: str, syllabus: str, topic: str) -> str:
             "status": "todo",
         })
     if not rows:
-        return "The model did not produce any lessons. Try again with a more specific topic."
+        return "The model did not produce any lessons. Try a more specific topic."
 
-    _write_csv(syl_path, SYLLABUS_HEADER, rows)
-    _write_csv(_quiz_path(subject, syllabus), QUIZ_HEADER, [])
+    _write_csv_dicts(syl_path, SYLLABUS_HEADER, rows)
+    _write_csv_header_only(_quiz_path(subject, syllabus), QUIZ_HEADER)
     _log(subject, syllabus, "", "", "syllabus_created", f"{len(rows)} lessons on {topic}")
 
-    outline = "\n".join(f"{r['lesson_id']} {r['title']} ({r['level']})" for r in rows)
-    note = "" if results else f"\nNote: no web results were found ({'; '.join(errors) or 'no matches'}), so the syllabus uses general knowledge."
-    return f"Saved syllabus '{_slug(syllabus)}' for '{subject}' with {len(rows)} lessons:\n{outline}{note}"
+    outline = "\n".join(f"- {r['lesson_id']} {r['title']} ({r['level']})" for r in rows)
+    note = ""
+    if not results:
+        note = f"\n\nNote: no web results were found ({'; '.join(errors) or 'no matches'}), so the syllabus uses general knowledge."
+    return f"Saved syllabus '{_slug(syllabus)}' for '{_slug(subject)}' with {len(rows)} lessons:\n{outline}{note}"
 
 
 # ---------- teaching ----------
 
-def teach_next_lesson(subject: str, syllabus: str) -> str:
-    rows = _read_csv(_syllabus_path(subject, syllabus))
-    if not rows:
-        return f"No syllabus '{_slug(syllabus)}' for '{subject}'."
-
-    lesson = next((r for r in rows if r["status"] != "done"), None)
-    if lesson is None:
-        return "All lessons in this syllabus are done."
-
-    refs = _read_json(_sources_path(subject, syllabus), [])
+def _generate_lesson(lesson: dict, refs: list[dict]) -> str:
     context = _format_refs(refs) if refs else "No reference material. Use general knowledge carefully."
-
-    teach_prompt = (
+    prompt = (
         f"Lesson {lesson['lesson_id']}: {lesson['title']} (level: {lesson['level']})\n"
         f"Objective: {lesson['objective']}\n\n"
         f"Reference material:\n{context}\n\n"
-        "Teach this lesson in about 250 words: the main idea in plain language, one small example, "
-        "then one check question at the end."
+        "Teach this lesson in about 300 words: the main idea, the math if the objective needs it, "
+        "one small worked example, then one check question at the end."
     )
-    text = models.text_model.invoke([("system", TEACH_SYSTEM), ("user", teach_prompt)]).content.strip()
-
-    quiz_saved = 0
-    quiz_note = ""
-    try:
-        quiz_prompt = (
-            f"Lesson: {lesson['title']}\nObjective: {lesson['objective']}\n\n"
-            f"Reference material:\n{context}\n\n"
-            "Write 3 quiz questions (type 'quiz') and 1 practical task (type 'task') about this lesson. "
-            "Use only the reference material. source = the number of the reference you used."
-        )
-        raw = models.json_model.invoke([("system", QUIZ_SYSTEM), ("user", quiz_prompt)]).content
-        items = _parse_json_list(raw)
-        quiz_rows = [
-            [lesson["lesson_id"], str(item.get("type", "quiz")), str(item.get("question", "")),
-             str(item.get("expected_answer", "")), _ref_url(refs, item.get("source")), ""]
-            for item in items if str(item.get("question", "")).strip()
-        ]
-        _append_csv(_quiz_path(subject, syllabus), QUIZ_HEADER, quiz_rows)
-        quiz_saved = len(quiz_rows)
-    except Exception as e:
-        quiz_note = f"\n\n(Quiz could not be saved: {e})"
-
-    _log(subject, syllabus, lesson["lesson_id"], lesson["title"], "taught")
-    return f"{lesson['lesson_id']} {lesson['title']}\n\n{text}\n\n(Quiz items saved: {quiz_saved}){quiz_note}"
+    return models.text_model.invoke([("system", LESSON_SYSTEM), ("user", prompt)]).content.strip()
 
 
-def mark_lesson_done(subject: str, syllabus: str) -> str:
+def _generate_quiz(subject: str, syllabus: str, lesson: dict, refs: list[dict]) -> int:
+    context = _format_refs(refs) if refs else "No reference material."
+    prompt = (
+        f"Lesson: {lesson['title']}\nObjective: {lesson['objective']}\n\n"
+        f"Reference material:\n{context}\n\n"
+        "Write 3 quiz questions (type 'quiz') and 1 practical task (type 'task') about this lesson. "
+        "source = the number of the reference you used."
+    )
+    raw = models.json_model.invoke([("system", QUIZ_SYSTEM), ("user", prompt)]).content
+    items = _parse_json_list(raw)
+    rows = [
+        [lesson["lesson_id"], str(item.get("type", "quiz")), str(item.get("question", "")),
+         str(item.get("expected_answer", "")), _ref_url(refs, item.get("source")), ""]
+        for item in items if str(item.get("question", "")).strip()
+    ]
+    _append_csv(_quiz_path(subject, syllabus), QUIZ_HEADER, rows)
+    return len(rows)
+
+
+def next_lesson(subject: str, syllabus: str) -> dict:
+    """
+    Returns the first lesson that is not done yet.
+    The first time, it writes the lesson text and quiz and logs 'taught'.
+    After that it reuses the saved text, so reopening a lesson never repeats or drifts.
+    """
+    rows = _read_csv(_syllabus_path(subject, syllabus))
+    if not rows:
+        return {"error": f"No syllabus '{_slug(syllabus)}' for '{_slug(subject)}'."}
+
+    lesson = _open_lesson(rows)
+    if lesson is None:
+        return {"finished": True}
+
+    refs = _read_json(_sources_path(subject, syllabus), [])
+    text_path = _lesson_text_path(subject, syllabus, lesson["lesson_id"])
+    quiz_error = ""
+
+    if text_path.is_file():
+        text = text_path.read_text(encoding="utf-8")
+    else:
+        text = _generate_lesson(lesson, refs)  # if this fails, nothing is saved and the error reaches the UI
+        text_path.parent.mkdir(parents=True, exist_ok=True)
+        text_path.write_text(text, encoding="utf-8")
+        _log(subject, syllabus, lesson["lesson_id"], lesson["title"], "taught")
+        try:
+            _generate_quiz(subject, syllabus, lesson, refs)
+        except Exception as e:
+            quiz_error = f"The quiz could not be generated: {e}"
+
+    quiz = [
+        r["question"] for r in _read_csv(_quiz_path(subject, syllabus))
+        if r["lesson_id"] == lesson["lesson_id"]
+    ]
+    return {
+        "id": lesson["lesson_id"],
+        "title": lesson["title"],
+        "text": text,
+        "quiz": quiz,
+        "quiz_error": quiz_error,
+    }
+
+
+def ask_about_lesson(subject: str, syllabus: str, question: str) -> str:
+    """Answers a question about the current open lesson. Uses only the saved lesson text and references."""
+    if not question.strip():
+        return "Type a question first."
+    rows = _read_csv(_syllabus_path(subject, syllabus))
+    lesson = _open_lesson(rows) if rows else None
+    if lesson is None:
+        return "There is no open lesson. Create a syllabus or finish the current one first."
+
+    text_path = _lesson_text_path(subject, syllabus, lesson["lesson_id"])
+    if not text_path.is_file():
+        return "Open the lesson first with 'Next lesson'."
+
+    refs = _read_json(_sources_path(subject, syllabus), [])
+    prompt = (
+        f"Lesson:\n{text_path.read_text(encoding='utf-8')}\n\n"
+        f"Reference material:\n{_format_refs(refs) or 'none'}\n\n"
+        f"Learner question: {question}"
+    )
+    return models.text_model.invoke([("system", QA_SYSTEM), ("user", prompt)]).content.strip()
+
+
+def finish_lesson(subject: str, syllabus: str) -> str:
     path = _syllabus_path(subject, syllabus)
     rows = _read_csv(path)
     if not rows:
-        return f"No syllabus '{_slug(syllabus)}' for '{subject}'."
+        return f"No syllabus '{_slug(syllabus)}' for '{_slug(subject)}'."
 
-    lesson = next((r for r in rows if r["status"] != "done"), None)
+    lesson = _open_lesson(rows)
     if lesson is None:
         return "All lessons are already done."
-
-    taught = any(
-        r["Lesson ID"] == lesson["lesson_id"] and r["Status"] == "taught"
-        and r["Syllabus"] == _slug(syllabus)
-        for r in _read_csv(_log_path(subject))
-    )
-    if not taught:
-        return f"{lesson['lesson_id']} has not been taught yet. Teach it first."
+    if not _lesson_text_path(subject, syllabus, lesson["lesson_id"]).is_file():
+        return f"Open {lesson['lesson_id']} with 'Next lesson' before marking it done."
 
     lesson["status"] = "done"
-    _write_csv(path, SYLLABUS_HEADER, rows)
+    _write_csv_dicts(path, SYLLABUS_HEADER, rows)
     _log(subject, syllabus, lesson["lesson_id"], lesson["title"], "done")
 
-    nxt = next((r for r in rows if r["status"] != "done"), None)
+    nxt = _open_lesson(rows)
     tail = f"Next: {nxt['lesson_id']} {nxt['title']}." if nxt else "That was the last lesson."
     return f"Marked {lesson['lesson_id']} {lesson['title']} as done. {tail}"
